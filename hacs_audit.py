@@ -683,7 +683,8 @@ def _in_scope(path, has_cc, has_built=True):
             return not SKIP_DIRS.search(_inner(low))
         skip = SKIP_DIRS if has_built else SKIP_DIRS_NOSRC
         return not skip.search(low) and not re.search(r"(?:^|/)(?:rollup|webpack|vite|babel|eslint|jest|"
-                                                          r"karma|gulpfile|gruntfile|prettier)[\w.-]*\.(?:config\.)?m?js$", low)
+                                                          r"karma|gulpfile|gruntfile|prettier|release|commitlint|postcss|tailwind|tsup|svelte|lint-staged|"
+                                                          r"stylelint|vitest|playwright|wdio)[\w.-]*\.(?:config\.)?[mc]?js$", low)
     if kind == "script":
         return "custom_components/" in low
     return False
@@ -693,6 +694,7 @@ def scan_target(files, label=""):
     """files: {relative_path: text}. Returns an audit result dict."""
     findings, info = [], []
     total = 0
+    scanned = 0
     has_cc = any("custom_components/" in p.lower() for p in files)
     has_built = any(re.match(r"(?:release|dist)/", p.lower()) and p.lower().endswith(JS_EXT) for p in files)
     py_blob = "\n".join(t for p, t in files.items() if p.lower().endswith(PY_EXT)).lower()
@@ -718,6 +720,7 @@ def scan_target(files, label=""):
                               path, 0, "", ""))
             break
         before = len(findings)
+        scanned += 1
         _scan_text(files[path], path, findings, info, kind)
         if kind == "script" and base not in py_blob:
             for f in findings[before:]:
@@ -734,7 +737,14 @@ def scan_target(files, label=""):
                 findings.remove(f)
                 f["severity"] = "INFO"
                 info.append(f)
-    return _summarise(findings, info, label)
+    r = _summarise(findings, info, label)
+    r["scanned_files"] = scanned
+    if not scanned:
+        # e.g. a card whose code only exists as a release asset that could not be fetched, or a
+        # TypeScript-only checkout: SAFE would be a lie
+        r["incomplete"] = True
+        r["summary"] = "Nothing scannable (no Python/JS that Home Assistant or the browser would run)"
+    return r
 
 
 def _summarise(findings, info, label):
@@ -864,8 +874,13 @@ def fetch_repo(repo, ref=None, release=True):
     except ValueError:
         pass
     try:
-        rel = json.loads(_get("https://api.github.com/repos/%s/releases/latest" % repo, tries=2))
-    except Exception:
+        rel = json.loads(_get("https://api.github.com/repos/%s/releases/latest" % repo, tries=4))
+    except urllib.error.HTTPError as e:
+        if e.code != 404:   # 404 = no releases: HACS installs from the repository itself
+            files["\0release-error"] = "HTTP %d" % e.code
+        return files
+    except Exception as e:
+        files["\0release-error"] = str(e)[:120]
         return files
     want = hj.get("filename")
     for a in rel.get("assets", [])[:30]:
@@ -890,7 +905,13 @@ def audit_github(spec):
     repo = re.sub(r"^https?://github\.com/", "", repo).strip("/")
     if repo.endswith(".git"):
         repo = repo[:-4]
-    return scan_target(fetch_repo(repo, ref or None), repo + ("@" + ref if ref else ""))
+    files = fetch_repo(repo, ref or None)
+    err = files.pop("\0release-error", None)
+    r = scan_target(files, repo + ("@" + ref if ref else ""))
+    if err:
+        r["release_error"] = err
+        r["incomplete"] = True
+    return r
 
 
 def hacs_default(category):
@@ -902,9 +923,16 @@ _ICON = {"CRITICAL": "\U0001F534", "HIGH": "\U0001F7E0", "MEDIUM": "\U0001F7E1",
 
 
 def _print(r, verbose):
+    if r.get("incomplete") and not r["findings"]:
+        print("\u26AA %s  [INCOMPLETE]  %s" % (r["target"], r["summary"]))
+        if r.get("release_error"):
+            print("    latest release could not be fetched: %s" % r["release_error"])
+        return
     print("%s %s  [%s]  score=%d  (%d findings, %d info)" % (
         _ICON.get(r["risk_level"], "?"), r["target"], r["risk_level"], r["risk_score"],
         r["total_findings"], r["info_count"]))
+    if r.get("release_error"):
+        print("    note: latest release could not be fetched (%s); scanned the repository only" % r["release_error"])
     for f in r["findings"]:
         print("    %-8s %s  %s:%s" % (f["severity"], f["name"], f["file"], f["line"]))
         if f["context"] and f["line"]:

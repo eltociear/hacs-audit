@@ -65,6 +65,11 @@ def main():
     ok = ha.scan_target(files, "bare")["risk_level"] == "CRITICAL"
     print("%s bare component dir -> scanned as integration" % ("PASS" if ok else "FAIL"))
     fails += not ok
+    # nothing in scope (TypeScript-only checkout, release asset unavailable) is INCOMPLETE, not SAFE
+    r = ha.scan_target({"src/card.ts": "export class Card {}", "hacs.json": "{}"}, "ts-only")
+    ok = r.get("incomplete") is True and r["scanned_files"] == 0
+    print("%s nothing scannable -> incomplete" % ("PASS" if ok else "FAIL"))
+    fails += not ok
     # performance: a 5 MB single-line minified card bundle must scan quickly
     blob = ("var a=function(b){return b+1};" * 170000)[:5000000]
     t0 = time.time()
