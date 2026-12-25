@@ -12,6 +12,17 @@ python hacs_audit.py ./custom_components/some_domain
 #     CRITICAL Hard-coded Collector Endpoint  custom_components/some_domain/__init__.py:9
 ```
 
+## Use it from your coding agent
+
+```
+/plugin install hacs-audit --marketplace eltociear/supply-chain-audit     # Claude Code
+npx skills add eltociear/hacs-audit                                       # Codex, Cursor and others
+```
+
+Then ask, for example, *"Are these Home Assistant integrations safe to install?"* The agent runs the scanner, reads the flagged code and explains
+what it found. For all 24 ecosystems at once, install
+[supply-chain-audit](https://github.com/eltociear/supply-chain-audit) instead.
+
 ## Why this exists
 
 A custom integration is arbitrary Python that Home Assistant imports **into its own process**.
