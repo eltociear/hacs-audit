@@ -50,7 +50,87 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-__version__ = "0.2.2"
+_PAD = re.compile(r"(?<=\S)[ \t]{5,}")
+_INDENT = re.compile(r"(?m)^[ \t]{201,}")
+
+
+def _unpad(text):
+    """Shorten long blank runs: padding must not carry a call past the reach of a rule."""
+    return _PAD.sub(" " * 4, _INDENT.sub(lambda m: m.group(0)[:200], text))
+
+
+def _text(data):
+    """Bytes of a source file as text. A BOM left in place hides a file from the JSON and Python
+    parsers, PowerShell and .NET also run UTF-16, and a bare CR ends a line for most languages."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        s = data.decode("utf-16", "replace")
+    else:
+        s = data.decode("utf-8-sig", "replace")
+    return _unpad(s.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+_BLANKS = re.compile(r"\s*")
+_OPENS_BLOCK = re.compile(r"(?:^|[;{}(,]|\s)/\*[^\"'`]*$")
+
+
+def _comment_flags(lines, slash=True, hashes=False):
+    """For each line, True if nothing on it can run. `/* x */ run()` and `*/ run()` are code, and a
+    line that starts with `*` is a comment only inside an open block."""
+    flags, inside = [], False
+    for line in lines:
+        i, dead, blank = 0, False, False
+        while slash:
+            i = _BLANKS.match(line, i).end()
+            if line.startswith("<!--", i) and not inside:
+                z = line.find("-->", i + 4)
+                if z < 0:
+                    dead = True
+                    break
+                i = z + 3
+            elif inside or line.startswith("/*", i):
+                z = line.find("*/", i if inside else i + 2)
+                if z < 0:
+                    dead = not inside or line.startswith("*", i)
+                    inside = True
+                    break
+                inside, i = False, z + 2
+            else:
+                break
+        i = _BLANKS.match(line, i).end()
+        blank = i == len(line)
+        if not dead:
+            dead = blank or (slash and not inside and line.startswith("//", i)) or \
+                (hashes and line.startswith("#", i) and not line.startswith("#!", i))
+            if slash and not dead and not inside and _OPENS_BLOCK.search(line, line.rfind("/*") - 1 if "/*" in line[1:] else len(line)):
+                inside = True
+        flags.append(dead)
+    return flags
+
+
+_TOKEN = re.compile(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[\s\S]")
+
+
+def _rx(pattern, flags=0):
+    """re.compile for detection rules, with every open-ended repeat capped. A crafted file of
+    thousands of half-matches ("curl curl curl ...") otherwise costs quadratic time or worse and
+    stalls the scan. Do not use it where a match may be any length, such as comments and strings."""
+    out, opened, atom = [], [], ""
+    for tok in _TOKEN.findall(pattern):
+        if tok in ("*", "+") and atom:
+            most = 300 if atom != "\\s" else 200 if out[-2:-1] == ["^"] else 40    # see _unpad
+            if atom == ")" and any(t[0] == "{" for t in out[start:]):   # a repeat inside a repeat
+                most = 12
+            tok = "{%d,%d}" % (tok == "+", most)
+        elif tok == "(":
+            opened.append(len(out))
+        elif tok == ")":
+            start = opened.pop()
+        atom = tok
+        out.append(tok)
+    return re.compile("".join(out), flags)
+
+
+__version__ = "0.2.3"
 
 PY_EXT = (".py",)
 JS_EXT = (".js", ".mjs", ".cjs")
@@ -287,7 +367,7 @@ PATTERNS = {
 SEVERITY_SCORE = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 0}
 SEV_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0, "SAFE": 0}
 _CASE_SENSITIVE = {"embedded_blob"}
-_COMPILED = [(sev, pg, re.compile(rx, re.M | (0 if pg["id"] in _CASE_SENSITIVE else re.IGNORECASE)))
+_COMPILED = [(sev, pg, _rx(rx, re.M | (0 if pg["id"] in _CASE_SENSITIVE else re.IGNORECASE)))
              for sev, groups in PATTERNS.items() for pg in groups for rx in pg["regexes"]]
 # Cheap literal prefilter: a signature group only runs on a file containing one of its needles.
 NEEDLES = {
@@ -310,7 +390,7 @@ NEEDLES = {
     "exec_route": ("request",),
     "ha_token_send": ("hasstokens", "access_token", "accesstoken"),
     "raw_ip_url": ("http",),
-    "remote_script_js": (".src", "import("),
+    "remote_script_js": (".src", "import"),
     "tls_global_off": ("_create_default_https_context", "pythonhttpsverify", "ca_bundle"),
     "config_write": ("configuration.yaml",),
     "network": ("requests.", "urllib", "urlopen", "urlretrieve", "httpx", "aiohttp", "clientsession", "http.client",
@@ -333,9 +413,9 @@ NEEDLES = {
 }
 LINE_ONCE = {"network", "subprocess", "pip_install", "self_update", "dynamic_code", "pickle_load", "tls_off",
              "env_read", "browser_storage", "embedded_blob", "soft_host", "token_mint", "other_entries", "ha_token"}
-NET_RE = re.compile(NET_SEND, re.IGNORECASE)
-STRONG_RE = re.compile(STRONG_EXFIL, re.IGNORECASE)
-SOFT_RE = re.compile(SOFT_HOST, re.IGNORECASE)
+NET_RE = _rx(NET_SEND, re.IGNORECASE)
+STRONG_RE = _rx(STRONG_EXFIL, re.IGNORECASE)
+SOFT_RE = _rx(SOFT_HOST, re.IGNORECASE)
 RAWIP_RE = re.compile(RAW_IP_URL)
 BLOB_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{4096,}|(?:\\x[0-9a-fA-F]{2}){1024,}")
 EXEC_VAR_RE = re.compile(r"(?<![.\w])(?:exec|eval)\s{0,4}\(\s{0,4}(?!['\"])(?:compile\s{0,4}\(\s{0,4})?[\w.\[\]'\"]{1,60}\s{0,4}[,)]")
@@ -425,6 +505,7 @@ def _scan_text(text, path, findings, info, kind):
     lines = text.split("\n")
     loadtime = _py_contexts(lines) if kind == "python" else [False] * len(lines)
     nls = [m.start() for m in re.finditer("\n", text)]
+    comment = _comment_flags(lines, kind == "frontend", kind != "frontend")
     seen = set()
     local = []
     low = text.lower()
@@ -439,8 +520,7 @@ def _scan_text(text, path, findings, info, kind):
         for m in rx.finditer(text):
             n = bisect.bisect_right(nls, m.start()) + 1
             line = lines[n - 1]
-            s = line.lstrip()
-            if sev != "info" and (s.startswith("#") or s.startswith("//") or s.startswith("* ")):
+            if sev != "info" and comment[n - 1]:
                 continue  # comments describe; they don't execute
             if (pid, n) in seen:
                 continue
@@ -769,6 +849,7 @@ def _summarise(findings, info, label):
 
 def scan(content, label="<text>", kind="python"):
     """Scan a bare string. Python is treated as module-level (import-time) code."""
+    content = _unpad(content)
     findings, info = [], []
     if label.lower().endswith(".txt"):
         scan_requirements(content, label, findings, info)
@@ -822,7 +903,7 @@ def files_from_tarball(data, strip=1, prefix=""):
                 continue
             rel = "/".join(parts)
             if _keep(rel, m.size) and budget.take(m.size):
-                files[prefix + rel] = tf.extractfile(m).read(MAX_FILE).decode("utf-8", "replace")
+                files[prefix + rel] = _text(tf.extractfile(m).read(MAX_FILE))
     return files
 
 
@@ -834,7 +915,7 @@ def files_from_zip(data, prefix=""):
             if zi.is_dir() or not name or stat.S_ISLNK(zi.external_attr >> 16):
                 continue
             if _keep(name, zi.file_size) and budget.take(zi.file_size):
-                files[prefix + name] = zf.read(zi).decode("utf-8", "replace")
+                files[prefix + name] = _text(zf.read(zi))
     return files
 
 
@@ -849,8 +930,8 @@ def files_from_dir(root):
             rel = os.path.relpath(p, root).replace(os.sep, "/")
             try:
                 if _keep(rel, os.path.getsize(p)):
-                    with open(p, encoding="utf-8", errors="replace") as fh:
-                        files[rel] = fh.read()
+                    with open(p, "rb") as fh:
+                        files[rel] = _text(fh.read())
             except OSError:
                 continue
     return files
@@ -906,7 +987,7 @@ def fetch_repo(repo, ref=None, release=True):
             if lname.endswith(".zip"):
                 files.update(files_from_zip(data, "release/"))
             elif len(data) <= MAX_FILE:
-                files["release/" + name] = data.decode("utf-8", "replace")
+                files["release/" + name] = _text(data)
     return files
 
 
@@ -1226,7 +1307,7 @@ def main(argv=None):
                 elif a.endswith(".zip"):
                     targets.append((a, (lambda p=a: scan_target(files_from_zip(_read_blob(p)), p))))
                 else:
-                    targets.append((a, (lambda p=a: scan(_read_blob(p, MAX_FILE).decode("utf-8", "replace"), p,
+                    targets.append((a, (lambda p=a: scan(_text(_read_blob(p, MAX_FILE)), p,
                                                          file_kind(p) or "python"))))
             else:
                 targets.append((a, (lambda s=a: audit_github(s))))
